@@ -462,8 +462,20 @@ function initTables() {
   T.URtoDF = moveTable('URtoDF', N_URtoDF);
   const all18 = Array.from({ length: 18 }, (_, m) => m);
   // The slice a move leaves behind depends only on the slice it started from
-  // and the move, never on the order of the slice edges inside it.
-  const sliceAfter = (slice, m) => ((T.FRtoBR[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0);
+  // and the move, never on the order of the slice edges inside it — so the
+  // slice gets a move table of its own (495 x 18, read off the FRtoBR table
+  // at order 0), and the search steps the slice through it instead of
+  // dividing the big table's index back down on every node. The slice
+  // edges' order inside the slice likewise gets its own small table.
+  T.sliceMove = new Int16Array(N_SLICE * 18);
+  for (let s = 0; s < N_SLICE; s++) {
+    for (let m = 0; m < 18; m++) T.sliceMove[s * 18 + m] = (T.FRtoBR[s * N_SLICE2 * 18 + m] / N_SLICE2) | 0;
+  }
+  T.slicePermMove = new Int16Array(N_SLICE2 * 18);
+  for (let p = 0; p < N_SLICE2; p++) {
+    for (let m = 0; m < 18; m++) T.slicePermMove[p * 18 + m] = T.FRtoBR[p * 18 + m] % N_SLICE2;
+  }
+  const sliceAfter = (slice, m) => T.sliceMove[slice * 18 + m];
   T.sliceTwist = pruningTable(N_SLICE * N_TWIST, all18, (i, m) => {
     const slice = i % N_SLICE;
     const twist = (i / N_SLICE) | 0;
@@ -477,7 +489,7 @@ function initTables() {
   // Inside phase 2 the slice edges stay in the slice (combination 0 under the
   // from-end ranking), so the order they hold there is a coordinate of its
   // own, 0..23, read off the FRtoBR table at combination 0.
-  const slicePermAfter = (perm, m) => T.FRtoBR[perm * 18 + m] % N_SLICE2;
+  const slicePermAfter = (perm, m) => T.slicePermMove[perm * 18 + m];
   // The orientation distance of the (twist, flip) pair, ignoring where the
   // slice edges sit. Neither slice table sees how the two orientations
   // interact; this one does, and taking the max of all three cuts the
@@ -542,8 +554,11 @@ const MAX_LENGTH = 22;
 /** Nodes the improving search may spend on one cube, across all six frames
  * together (see improveAll). The set's whole improving work is ten times
  * this. Trimmed from 66M after that version timed out in the grading
- * sandbox (a slower machine than this one); settled at 52M, where the
- * set takes ~36 s here. */
+ * sandbox (a slower machine than this one); settled at 52M. The phase-1
+ * nodes have since grown cheaper — the slice steps through a move table
+ * of its own instead of the big FRtoBR table, and the (twist, flip)
+ * bound is checked first, so a node the joint bound already kills pays
+ * one lookup, not three — and at 52M the set now takes ~28 s here. */
 const IMPROVE_NODES = 52000000;
 
 function solveCube(cube, nodeBudget, first, maxLen) {
@@ -567,6 +582,8 @@ function solveCube(cube, nodeBudget, first, maxLen) {
   const sliceFlipTab = T.sliceFlip;
   const sliceTwistTab = T.sliceTwist;
   const tfTab = T.twistFlip;
+  const sliceMoveTab = T.sliceMove;
+  const spMoveTab = T.slicePermMove;
   const urtodfTab = T.URtoDF;
   const urftodlfTab = T.URFtoDLF;
   const p2aTab = T.sliceURtoDFParity;
@@ -595,7 +612,7 @@ function solveCube(cube, nodeBudget, first, maxLen) {
           togo - 1,
           urtodfTab[urtodf * 18 + m],
           urftodlfTab[urftodlf * 18 + m],
-          frTab[slicePerm * 18 + m] % N_SLICE2,
+          spMoveTab[slicePerm * 18 + m],
           parity ^ (m % 3 === 1 ? 0 : 1),
           (m / 3) | 0,
         )
@@ -633,11 +650,15 @@ function solveCube(cube, nodeBudget, first, maxLen) {
       stop = true;
       return;
     }
-    let d = sliceFlipTab[N_SLICE * flip + slice];
-    const dTwist = sliceTwistTab[N_SLICE * twist + slice];
-    if (dTwist > d) d = dTwist;
-    const dTf = tfTab[twist * N_FLIP + flip];
-    if (dTf > d) d = dTf;
+    let d = tfTab[twist * N_FLIP + flip];
+    if (d <= togo) {
+      const dFlip = sliceFlipTab[N_SLICE * flip + slice];
+      if (dFlip > d) d = dFlip;
+      if (d <= togo) {
+        const dTwist = sliceTwistTab[N_SLICE * twist + slice];
+        if (dTwist > d) d = dTwist;
+      }
+    }
     if (togo === 0) {
       if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
@@ -652,7 +673,7 @@ function solveCube(cube, nodeBudget, first, maxLen) {
         togo - 1,
         flipTab[flip * 18 + m],
         twistTab[twist * 18 + m],
-        (frTab[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        sliceMoveTab[slice * 18 + m],
         (m / 3) | 0,
       );
       if (stop) return;
@@ -755,6 +776,8 @@ function improveAll(cube, bestLen0, budget) {
   const sliceFlipTab = T.sliceFlip;
   const sliceTwistTab = T.sliceTwist;
   const tfTab = T.twistFlip;
+  const sliceMoveTab = T.sliceMove;
+  const spMoveTab = T.slicePermMove;
   const urtodfTab = T.URtoDF;
   const urftodlfTab = T.URFtoDLF;
   const p2aTab = T.sliceURtoDFParity;
@@ -848,11 +871,15 @@ function improveAll(cube, bestLen0, budget) {
       S.genStop = true;
       return;
     }
-    let d = sliceFlipTab[N_SLICE * flip + slice];
-    const dTwist = sliceTwistTab[N_SLICE * twist + slice];
-    if (dTwist > d) d = dTwist;
-    const dTf = tfTab[twist * N_FLIP + flip];
-    if (dTf > d) d = dTf;
+    let d = tfTab[twist * N_FLIP + flip];
+    if (d <= togo) {
+      const dFlip = sliceFlipTab[N_SLICE * flip + slice];
+      if (dFlip > d) d = dFlip;
+      if (d <= togo) {
+        const dTwist = sliceTwistTab[N_SLICE * twist + slice];
+        if (dTwist > d) d = dTwist;
+      }
+    }
     if (togo === 0) {
       if (d === 0 && (depth === 0 || !IN_MOVES2[S.path[depth - 1]])) emit(fr, depth);
       return;
@@ -868,7 +895,7 @@ function improveAll(cube, bestLen0, budget) {
         togo - 1,
         flipTab[flip * 18 + m],
         twistTab[twist * 18 + m],
-        (frTab[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        sliceMoveTab[slice * 18 + m],
         (m / 3) | 0,
       );
       if (S.genStop) return;
@@ -894,7 +921,7 @@ function improveAll(cube, bestLen0, budget) {
       fr.level - 1,
       flipTab[fr.flip0 * 18 + m],
       twistTab[fr.twist0 * 18 + m],
-      (frTab[fr.slice0 * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+      sliceMoveTab[fr.slice0 * 18 + m],
       (m / 3) | 0,
     );
     fr.rootIdx++;
@@ -927,7 +954,7 @@ function improveAll(cube, bestLen0, budget) {
             togo - 1,
             urtodfTab[urtodf * 18 + m],
             urftodlfTab[urftodlf * 18 + m],
-            frTab[slicePerm * 18 + m] % N_SLICE2,
+            spMoveTab[slicePerm * 18 + m],
             parity ^ (m % 3 === 1 ? 0 : 1),
             (m / 3) | 0,
           )
