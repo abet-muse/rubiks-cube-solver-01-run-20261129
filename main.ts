@@ -541,9 +541,10 @@ function initTables() {
 const MAX_LENGTH = 22;
 /** Nodes the improving search may spend on one cube, across all six frames
  * together (see improveAll). The set's whole improving work is ten times
- * this; at the node rate seen here that keeps the set near half the
- * 60-second wall, so a slower sandbox still fits. */
-const IMPROVE_NODES = 66000000;
+ * this. Trimmed from 66M after that version timed out in the grading
+ * sandbox (a slower machine than this one); settled at 52M, where the
+ * set takes ~36 s here. */
+const IMPROVE_NODES = 52000000;
 
 function solveCube(cube, nodeBudget, first, maxLen) {
   initTables();
@@ -767,7 +768,7 @@ function improveAll(cube, bestLen0, budget) {
   const S = {
     spent: 0,
     budget,
-    genBudget: budget - 2000000, // generation stops here; the rest is
+    genBudget: budget - 1575758, // generation stops here; the rest is
     // reserved so the final candidates still get their phase-2 tries
     genStop: false,
     genDone: false,
@@ -973,7 +974,7 @@ function improveAll(cube, bestLen0, budget) {
   // shallow depths hold — in every frame, not just a favoured one — and
   // gathers the evidence phase B ranks by: the best estimate each frame
   // produced, and how many candidates it produced at that estimate.
-  const SHALLOW_NODES = 26000000;
+  const SHALLOW_NODES = 20484848;
   while (S.spent < SHALLOW_NODES && !S.genStop) {
     let progressed = false;
     for (const fr of frames) {
@@ -1012,7 +1013,7 @@ function improveAll(cube, bestLen0, budget) {
     for (const fr of ranked) {
       if (S.genStop || S.spent >= S.genBudget) break;
       if (fr.level > S.bestLen - 1) continue;
-      const sliceEnd = Math.min(S.genBudget, S.spent + 36000000);
+      const sliceEnd = Math.min(S.genBudget, S.spent + 28363636);
       const beforeLen = S.bestLen;
       while (!S.genStop && S.spent < sliceEnd && fr.level <= S.bestLen - 1) {
         genChunk(fr);
