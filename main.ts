@@ -539,10 +539,11 @@ function initTables() {
 // length, so only shorter solutions count.
 
 const MAX_LENGTH = 22;
-/** Nodes the improving search may spend on one frame of one cube. Six frames
- * at this budget keep the whole set near half the 60-second wall here, so a
- * slower sandbox still fits; past it the returns had flattened anyway. */
-const IMPROVE_NODES = 6000000;
+/** Nodes the improving search may spend on one cube, across all six frames
+ * together (see improveAll). The set's whole improving work is ten times
+ * this; at the node rate seen here that keeps the set near half the
+ * 60-second wall, so a slower sandbox still fits. */
+const IMPROVE_NODES = 66000000;
 
 function solveCube(cube, nodeBudget, first, maxLen) {
   initTables();
@@ -661,40 +662,393 @@ function solveCube(cube, nodeBudget, first, maxLen) {
   return { moves: best, nodes: Math.min(spent, nodeBudget) };
 }
 
+// ------------------------------------------------- best-first improving
+// Stage 2 used to walk frame by frame, each with its own node budget, trying
+// phase 2 on every phase-1 solution in depth-first order. That wastes most
+// of the budget twice over: hopeless frames burn their share before the
+// promising one is reached, and a candidate whose phase 2 must be long is
+// tried before a shorter-total one found later in the same level.
+//
+// This search instead keeps one node budget per cube, shared by all six
+// frames, and spends it in two phases. Phase 2 costs almost nothing next
+// to phase-1 generation, so what matters is which depths of which frames
+// get generated, and how soon each generated candidate is tried: a
+// depth's tree grows about fivefold per step, and the winning candidate
+// can sit a fraction of the way into a deep one. So generation goes in
+// chunks — one first move's subtree at a time — and after every chunk the
+// queued candidates are tried in order of estimated total length:
+// phase-1 length plus the phase-2 distance the pruning tables prove for
+// the state the path leaves behind. First, phase A: all six frames
+// generate the shallow depths in lockstep, banking the improvements
+// those depths hold anywhere and recording the best estimate each frame
+// produces, with counts. Then phase B: the rest of the budget deepens
+// the frames in the order that evidence ranks them — smallest estimate,
+// then most candidates at it — because a deep depth costs millions of
+// nodes in one frame and the winner, when a frame holds one, tends to
+// sit where the bounds promised most. The ranking is measured on this
+// cube's own candidates, never picked by hand, and a candidate whose
+// estimate reaches the incumbent's length is never tried. Counting is in
+// nodes only, so the search is deterministic.
+
+/** A min-heap of candidates by (estimate, insertion order). */
+class CandHeap {
+  constructor() {
+    this.a = [];
+  }
+  get size() {
+    return this.a.length;
+  }
+  peek() {
+    return this.a[0];
+  }
+  static less(x, y) {
+    return x.est < y.est || (x.est === y.est && x.seq < y.seq);
+  }
+  push(c) {
+    const a = this.a;
+    a.push(c);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!CandHeap.less(a[i], a[p])) break;
+      const t = a[i];
+      a[i] = a[p];
+      a[p] = t;
+      i = p;
+    }
+  }
+  pop() {
+    const a = this.a;
+    const top = a[0];
+    const last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let s = i;
+        if (l < a.length && CandHeap.less(a[l], a[s])) s = l;
+        if (r < a.length && CandHeap.less(a[r], a[s])) s = r;
+        if (s === i) break;
+        const t = a[i];
+        a[i] = a[s];
+        a[s] = t;
+        i = s;
+      }
+    }
+    return top;
+  }
+}
+
+/**
+ * Searches every frame of `cube` for a solution shorter than `bestLen0`,
+ * spending at most `budget` nodes in total. Returns the winning moves in
+ * the original frame, or null when nothing shorter turned up.
+ */
+function improveAll(cube, bestLen0, budget) {
+  initTables();
+  const flipTab = T.flip;
+  const twistTab = T.twist;
+  const frTab = T.FRtoBR;
+  const sliceFlipTab = T.sliceFlip;
+  const sliceTwistTab = T.sliceTwist;
+  const tfTab = T.twistFlip;
+  const urtodfTab = T.URtoDF;
+  const urftodlfTab = T.URFtoDLF;
+  const p2aTab = T.sliceURtoDFParity;
+  const p2bTab = T.sliceURFtoDLFParity;
+  const dist2 = (urtodf, urftodlf, slicePerm, parity) =>
+    Math.max(
+      p2aTab[(urtodf * N_SLICE2 + slicePerm) * 2 + parity],
+      p2bTab[(urftodlf * N_SLICE2 + slicePerm) * 2 + parity],
+    );
+
+  const S = {
+    spent: 0,
+    budget,
+    genBudget: budget - 2000000, // generation stops here; the rest is
+    // reserved so the final candidates still get their phase-2 tries
+    genStop: false,
+    genDone: false,
+    attStop: false,
+    stop: false,
+    bestLen: bestLen0,
+    best: null, // { fr, moves } in the frame's own coordinates
+    seq: 0,
+    heap: new CandHeap(),
+    path: new Int8Array(64),
+    seen: new Set(),
+    allMin: new Array(6).fill(Infinity), // best estimate each frame has emitted
+    cntMin: new Array(6).fill(0), // how many candidates at that estimate
+    cntMin1: new Array(6).fill(0), // how many at that estimate plus one
+  };
+
+  const frames = [];
+  for (const sigma of AXES) {
+    const framed = sigma ? rotateState(cube, sigma) : cube;
+    for (const inverted of [false, true]) {
+      const target = inverted ? inverseCube(framed) : framed;
+      frames.push({
+        idx: frames.length,
+        sigma,
+        inverted,
+        target,
+        flip0: flipGet(target),
+        twist0: twistGet(target),
+        slice0: (COORDS.FRtoBR.get(target.ep) / N_SLICE2) | 0,
+        level: 0, // the phase-1 depth currently being generated
+        rootIdx: 0, // the next first move of that depth to generate
+        done: false,
+      });
+    }
+  }
+  const ROOTS = NEXT1[6]; // any of the 18 moves may open a phase-1 path
+
+  /** A finished phase-1 path of frame `fr`: price it and queue it. */
+  function emit(fr, d1) {
+    const sub = fr.target.clone();
+    for (let i = 0; i < d1; i++) sub.turn(S.path[i]);
+    const urftodlf = COORDS.URFtoDLF.get(sub.cp);
+    const urtodf = COORDS.URtoDF.get(sub.ep);
+    const slicePerm = COORDS.FRtoBR.get(sub.ep) % N_SLICE2;
+    const parity = cornerParity(sub);
+    const d2min = dist2(urtodf, urftodlf, slicePerm, parity);
+    const est = d1 + d2min;
+    if (est >= S.bestLen) return; // can never improve, now or later
+    if (est < S.allMin[fr.idx]) {
+      S.cntMin1[fr.idx] = est === S.allMin[fr.idx] - 1 ? S.cntMin[fr.idx] : 0;
+      S.allMin[fr.idx] = est;
+      S.cntMin[fr.idx] = 1;
+    } else if (est === S.allMin[fr.idx]) {
+      S.cntMin[fr.idx]++;
+    } else if (est === S.allMin[fr.idx] + 1) {
+      S.cntMin1[fr.idx]++;
+    }
+    S.heap.push({
+      est,
+      seq: S.seq++,
+      fr,
+      d1,
+      d2min,
+      path: Int8Array.from(S.path.subarray(0, d1)),
+      urtodf,
+      urftodlf,
+      slicePerm,
+      parity,
+      last: d1 === 0 ? 6 : (S.path[d1 - 1] / 3) | 0,
+    });
+  }
+
+  /** The phase-1 DFS: explores the subtree under the path already in
+   * S.path, queueing each completed path via emit. */
+  function dfs(fr, depth, togo, flip, twist, slice, last) {
+    if (++S.spent > S.genBudget) {
+      S.genStop = true;
+      return;
+    }
+    let d = sliceFlipTab[N_SLICE * flip + slice];
+    const dTwist = sliceTwistTab[N_SLICE * twist + slice];
+    if (dTwist > d) d = dTwist;
+    const dTf = tfTab[twist * N_FLIP + flip];
+    if (dTf > d) d = dTf;
+    if (togo === 0) {
+      if (d === 0 && (depth === 0 || !IN_MOVES2[S.path[depth - 1]])) emit(fr, depth);
+      return;
+    }
+    if (d > togo) return;
+    const next = NEXT1[last];
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      S.path[depth] = m;
+      dfs(
+        fr,
+        depth + 1,
+        togo - 1,
+        flipTab[flip * 18 + m],
+        twistTab[twist * 18 + m],
+        (frTab[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        (m / 3) | 0,
+      );
+      if (S.genStop) return;
+    }
+  }
+
+  /** Generates one chunk of frame fr's current depth: a single first
+   * move's whole subtree. A deep depth is far too large to generate whole
+   * before trying anything — the winning candidate can sit a fraction of
+   * the way into it — so candidates are drained between chunks. */
+  function genChunk(fr) {
+    if (fr.level === 0) {
+      dfs(fr, 0, 0, fr.flip0, fr.twist0, fr.slice0, 6);
+      fr.level = 1;
+      fr.rootIdx = 0;
+      return;
+    }
+    const m = ROOTS[fr.rootIdx];
+    S.path[0] = m;
+    dfs(
+      fr,
+      1,
+      fr.level - 1,
+      flipTab[fr.flip0 * 18 + m],
+      twistTab[fr.twist0 * 18 + m],
+      (frTab[fr.slice0 * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+      (m / 3) | 0,
+    );
+    fr.rootIdx++;
+    if (fr.rootIdx >= ROOTS.length) {
+      fr.level++;
+      fr.rootIdx = 0;
+    }
+  }
+
+  /** Tries phase 2 on one queued candidate, shortest total first. */
+  function tryCandidate(c) {
+    const path = S.path;
+    path.set(c.path);
+    function phase2(depth, togo, urtodf, urftodlf, slicePerm, parity, last) {
+      if (++S.spent > (S.genDone ? S.budget : S.genBudget)) {
+        if (S.genDone) S.stop = true;
+        else S.attStop = true;
+        return false;
+      }
+      const d = dist2(urtodf, urftodlf, slicePerm, parity);
+      if (d > togo) return false;
+      if (togo === 0) return d === 0;
+      const next = NEXT2[last];
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        path[depth] = m;
+        if (
+          phase2(
+            depth + 1,
+            togo - 1,
+            urtodfTab[urtodf * 18 + m],
+            urftodlfTab[urftodlf * 18 + m],
+            frTab[slicePerm * 18 + m] % N_SLICE2,
+            parity ^ (m % 3 === 1 ? 0 : 1),
+            (m / 3) | 0,
+          )
+        ) {
+          return true;
+        }
+        if (S.stop || S.attStop) return false;
+      }
+      return false;
+    }
+    for (let d2 = c.d2min; c.d1 + d2 < S.bestLen; d2++) {
+      if (phase2(c.d1, d2, c.urtodf, c.urftodlf, c.slicePerm, c.parity, c.last)) {
+        S.bestLen = c.d1 + d2;
+        S.best = { fr: c.fr, moves: Array.from(path.subarray(0, c.d1 + d2)) };
+        return;
+      }
+      if (S.stop || S.attStop) return;
+    }
+  }
+
+  /** Tries every queued candidate, cheapest estimate first. */
+  function drain() {
+    S.attStop = false;
+    // Once generation has stopped, mid-search tries would be cut short by
+    // the attempt ceiling on their first node and the candidates lost;
+    // leave the queue for the final drain, which tries it in full.
+    while (S.heap.size && !S.stop && !S.attStop && (S.genDone || !S.genStop)) {
+      const c = S.heap.pop();
+      if (c.est >= S.bestLen) {
+        S.heap.a.length = 0; // the queue is ordered: the rest are dead too
+        break;
+      }
+      // The same phase-2 start reached by another phase-1 path was already
+      // searched with a limit at least as generous; skip the repeat.
+      const key = [c.fr.idx, c.d1, c.last, c.urtodf, c.urftodlf, c.slicePerm, c.parity].join(',');
+      if (S.seen.has(key)) continue;
+      S.seen.add(key);
+      tryCandidate(c);
+    }
+  }
+
+  // Phase A: every frame generates in lockstep, one chunk per frame per
+  // round, until the shallow budget is spent. This banks the improvements
+  // shallow depths hold — in every frame, not just a favoured one — and
+  // gathers the evidence phase B ranks by: the best estimate each frame
+  // produced, and how many candidates it produced at that estimate.
+  const SHALLOW_NODES = 26000000;
+  while (S.spent < SHALLOW_NODES && !S.genStop) {
+    let progressed = false;
+    for (const fr of frames) {
+      if (fr.level > S.bestLen - 1) {
+        fr.done = true;
+        continue;
+      }
+      genChunk(fr);
+      drain();
+      progressed = true;
+      if (S.genStop || S.spent >= SHALLOW_NODES) break;
+    }
+    if (!progressed) break;
+  }
+
+  // Phase B: the remaining budget goes to the frames the evidence favours,
+  // best first — smallest estimate, then most candidates at that estimate,
+  // then most at estimate plus one — each in turn deepening chunk by chunk
+  // for a long slice. Deep depths cost millions of nodes per frame, and
+  // the winner, when a frame holds one, tends to sit in the frame whose
+  // bounds promised most; the ranking is measured on this cube's own
+  // candidates, never picked by hand. A frame that improves the incumbent
+  // restarts the ranking with the tighter bound.
+  const ranked = frames
+    .slice()
+    .sort(
+      (a, b) =>
+        S.allMin[a.idx] - S.allMin[b.idx] ||
+        S.cntMin[b.idx] - S.cntMin[a.idx] ||
+        S.cntMin1[b.idx] - S.cntMin1[a.idx] ||
+        a.idx - b.idx,
+    );
+  let improved = true;
+  while (improved && !S.genStop && S.spent < S.genBudget) {
+    improved = false;
+    for (const fr of ranked) {
+      if (S.genStop || S.spent >= S.genBudget) break;
+      if (fr.level > S.bestLen - 1) continue;
+      const sliceEnd = Math.min(S.genBudget, S.spent + 36000000);
+      const beforeLen = S.bestLen;
+      while (!S.genStop && S.spent < sliceEnd && fr.level <= S.bestLen - 1) {
+        genChunk(fr);
+        drain();
+      }
+      if (S.bestLen < beforeLen) improved = true;
+    }
+  }
+
+  // Generation is over: spend the reserved nodes trying whatever the
+  // last chunks queued — a winner emitted by the final chunk must not
+  // die untried just because generation hit its budget inside it.
+  S.genDone = true;
+  drain();
+
+  if (S.best === null) return null;
+  let moves = S.best.fr.inverted ? invertMoves(S.best.moves) : S.best.moves;
+  if (S.best.fr.sigma) moves = renameMoves(moves, invSigmaOf(S.best.fr.sigma));
+  return moves;
+}
+
 // ---------------------------------------------------------------- the driver
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /**
- * The shortest solution found for one cube: every frame (the three axes,
- * each forward and inverted) is searched in a fixed order with a fixed node
- * budget, and the shortest answer wins; ties keep the earlier frame. The
- * first frame also runs stage 1, so a solution always exists.
+ * The shortest solution found for one cube. Stage 1 always produces an
+ * answer of at most 22 moves on the plain cube; stage 2 (improveAll) then
+ * searches all six frames best-first under one shared node budget.
  */
 export function solveBest(cube, budget) {
-  let best = null;
-  for (const sigma of AXES) {
-    const framed = sigma ? rotateState(cube, sigma) : cube;
-    const unframe = sigma ? invSigmaOf(sigma) : null;
-    for (const inverted of [false, true]) {
-      const target = inverted ? inverseCube(framed) : framed;
-      let found = null;
-      if (best === null) {
-        const firstRes = solveCube(target, Number.MAX_SAFE_INTEGER, true, MAX_LENGTH);
-        if (firstRes.moves === null) throw new Error(`no solution within ${MAX_LENGTH} moves`);
-        found = firstRes.moves;
-        const better = solveCube(target, budget, false, found.length - 1);
-        if (better.moves !== null) found = better.moves;
-      } else {
-        const better = solveCube(target, budget, false, best.length - 1);
-        if (better.moves !== null) found = better.moves;
-      }
-      if (found === null) continue;
-      let moves = inverted ? invertMoves(found) : found;
-      if (unframe) moves = renameMoves(moves, unframe);
-      if (best === null || moves.length < best.length) best = moves;
-    }
-  }
+  const firstRes = solveCube(cube, Number.MAX_SAFE_INTEGER, true, MAX_LENGTH);
+  if (firstRes.moves === null) throw new Error(`no solution within ${MAX_LENGTH} moves`);
+  let best = firstRes.moves;
+  const better = improveAll(cube, best.length, budget);
+  if (better !== null && better.length < best.length) best = better;
   return best;
 }
 
