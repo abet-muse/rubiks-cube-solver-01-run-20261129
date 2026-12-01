@@ -141,6 +141,92 @@ function fromFacelets(s) {
   return c;
 }
 
+// ------------------------------------------------------------ other frames
+// One cube can be searched in several frames, and the shortest answer wins.
+// A frame is the cube physically rotated so another pair of faces plays the
+// U/D role (the phase-1 subgroup is tied to that axis), optionally inverted
+// (search the inverse cube, then invert the answer back — the NISS idea).
+// Both maps are exact. A rotated cube's solution maps back by renaming each
+// move's face through the inverse rotation, the power unchanged; an inverted
+// cube's solution maps back by reversing the list and flipping each power.
+// A frame map sigma[f] is the face that face f's stickers move to.
+
+const SIGMA_RL = [1, 2, 0, 4, 5, 3]; // U->R->F->U, D->L->B->D: the R/L axis
+const SIGMA_FB = [2, 1, 3, 5, 4, 0]; // U->F->D->B->U, R and L stay: the F/B axis
+const AXES = [null, SIGMA_RL, SIGMA_FB];
+
+const CORNER_SLOT_FACES = CORNER_FACELET.map((t) => t.map((idx) => FACES[(idx / 9) | 0]));
+const EDGE_SLOT_FACES = EDGE_FACELET.map((t) => t.map((idx) => FACES[(idx / 9) | 0]));
+
+function positionWithFaces(slotFaces, faces) {
+  const key = faces.slice().sort().join('');
+  for (let i = 0; i < slotFaces.length; i++) {
+    if (slotFaces[i].slice().sort().join('') === key) return i;
+  }
+  throw new Error('no position with faces ' + key);
+}
+
+/** The state of `cube` after physically rotating it by the face map sigma. */
+function rotateState(cube, sigma) {
+  const turn = (face) => FACES[sigma[FACES.indexOf(face)]];
+  const out = new Cube();
+  for (let i = 0; i < 8; i++) {
+    const colors = CORNER_COLOR[cube.cp[i]];
+    const co = cube.co[i];
+    const j = positionWithFaces(CORNER_SLOT_FACES, CORNER_SLOT_FACES[i].map(turn));
+    const slotColor = new Array(3);
+    for (let s = 0; s < 3; s++) {
+      const col = colors[(((s - co) % 3) + 3) % 3];
+      slotColor[CORNER_SLOT_FACES[j].indexOf(turn(CORNER_SLOT_FACES[i][s]))] = turn(col);
+    }
+    const key = slotColor.slice().sort().join('');
+    let k = 0;
+    while (CORNER_COLOR[k].split('').sort().join('') !== key) k++;
+    out.cp[j] = k;
+    out.co[j] = slotColor.indexOf(CORNER_COLOR[k][0]);
+  }
+  for (let i = 0; i < 12; i++) {
+    const colors = EDGE_COLOR[cube.ep[i]];
+    const eo = cube.eo[i];
+    const j = positionWithFaces(EDGE_SLOT_FACES, EDGE_SLOT_FACES[i].map(turn));
+    const slotColor = new Array(2);
+    for (let s = 0; s < 2; s++) {
+      const col = colors[(((s - eo) % 2) + 2) % 2];
+      slotColor[EDGE_SLOT_FACES[j].indexOf(turn(EDGE_SLOT_FACES[i][s]))] = turn(col);
+    }
+    const key = slotColor.slice().sort().join('');
+    let k = 0;
+    while (EDGE_COLOR[k].split('').sort().join('') !== key) k++;
+    out.ep[j] = k;
+    out.eo[j] = slotColor.indexOf(EDGE_COLOR[k][0]);
+  }
+  return out;
+}
+
+/** The inverse cube: the state the inverse move sequence would leave behind. */
+function inverseCube(cube) {
+  const inv = new Cube();
+  for (let i = 0; i < 8; i++) {
+    inv.cp[cube.cp[i]] = i;
+    inv.co[cube.cp[i]] = (3 - cube.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[cube.ep[i]] = i;
+    inv.eo[cube.ep[i]] = cube.eo[i];
+  }
+  return inv;
+}
+
+const invSigmaOf = (sigma) => {
+  const r = new Array(6);
+  sigma.forEach((v, i) => (r[v] = i));
+  return r;
+};
+/** A solution of a rotated cube, renamed back into the original frame. */
+const renameMoves = (moves, sigma) => moves.map((m) => sigma[(m / 3) | 0] * 3 + (m % 3));
+/** A solution of the inverse cube, inverted back into a solution of the cube. */
+const invertMoves = (moves) => moves.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (2 - (m % 3)));
+
 // ---------------------------------------------------------------- coordinates
 // A coordinate names a part of the cube by one number, so the search can look
 // up how far that part is from solved. Twist (corner orientation, 2187),
@@ -392,6 +478,36 @@ function initTables() {
   // from-end ranking), so the order they hold there is a coordinate of its
   // own, 0..23, read off the FRtoBR table at combination 0.
   const slicePermAfter = (perm, m) => T.FRtoBR[perm * 18 + m] % N_SLICE2;
+  // The orientation distance of the (twist, flip) pair, ignoring where the
+  // slice edges sit. Neither slice table sees how the two orientations
+  // interact; this one does, and taking the max of all three cuts the
+  // phase-1 tree by well over half. 2187 * 2048 bytes; filled by a plain
+  // breadth-first pass here because the generic builder's per-step closure
+  // costs seconds over 4.5M states.
+  {
+    const tf = new Uint8Array(N_TWIST * N_FLIP).fill(255);
+    tf[0] = 0;
+    const queue = new Int32Array(N_TWIST * N_FLIP);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    while (head < tail) {
+      const i = queue[head++];
+      const twist = (i / N_FLIP) | 0;
+      const flip = i - twist * N_FLIP;
+      const d = tf[i] + 1;
+      const tRow = twist * 18;
+      const fRow = flip * 18;
+      for (let m = 0; m < 18; m++) {
+        const j = T.twist[tRow + m] * N_FLIP + T.flip[fRow + m];
+        if (tf[j] === 255) {
+          tf[j] = d;
+          queue[tail++] = j;
+        }
+      }
+    }
+    T.twistFlip = tf;
+  }
   // A quarter turn is a 4-cycle of the corners, an odd permutation; a half
   // turn is even. So parity flips on quarter turns and holds on half turns.
   const parityAfter = (parity, m) => parity ^ ((m % 3 === 1) ? 0 : 1);
@@ -423,8 +539,10 @@ function initTables() {
 // length, so only shorter solutions count.
 
 const MAX_LENGTH = 22;
-/** Nodes stage 2 may spend on one cube, after stage 1 has answered it. */
-const IMPROVE_NODES = 12000000;
+/** Nodes the improving search may spend on one frame of one cube. Six frames
+ * at this budget keep the whole set near half the 60-second wall here, so a
+ * slower sandbox still fits; past it the returns had flattened anyway. */
+const IMPROVE_NODES = 6000000;
 
 function solveCube(cube, nodeBudget, first, maxLen) {
   initTables();
@@ -439,12 +557,22 @@ function solveCube(cube, nodeBudget, first, maxLen) {
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+  // The tables, held in locals: the two searches below are the hot loop of
+  // the whole program, and they price every node by these lookups alone.
+  const flipTab = T.flip;
+  const twistTab = T.twist;
+  const frTab = T.FRtoBR;
+  const sliceFlipTab = T.sliceFlip;
+  const sliceTwistTab = T.sliceTwist;
+  const tfTab = T.twistFlip;
+  const urtodfTab = T.URtoDF;
+  const urftodlfTab = T.URFtoDLF;
+  const p2aTab = T.sliceURtoDFParity;
+  const p2bTab = T.sliceURFtoDLFParity;
   const dist2 = (urtodf, urftodlf, slicePerm, parity) =>
     Math.max(
-      T.sliceURtoDFParity[(urtodf * N_SLICE2 + slicePerm) * 2 + parity],
-      T.sliceURFtoDLFParity[(urftodlf * N_SLICE2 + slicePerm) * 2 + parity],
+      p2aTab[(urtodf * N_SLICE2 + slicePerm) * 2 + parity],
+      p2bTab[(urftodlf * N_SLICE2 + slicePerm) * 2 + parity],
     );
 
   function phase2(depth, togo, urtodf, urftodlf, slicePerm, parity, last) {
@@ -452,22 +580,21 @@ function solveCube(cube, nodeBudget, first, maxLen) {
       stop = true;
       return false;
     }
-    if (togo === 0) return dist2(urtodf, urftodlf, slicePerm, parity) === 0;
-    if (dist2(urtodf, urftodlf, slicePerm, parity) > togo) return false;
+    const d = dist2(urtodf, urftodlf, slicePerm, parity);
+    if (d > togo) return false;
+    if (togo === 0) return d === 0;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      const newPerm = T.FRtoBR[slicePerm * 18 + m] % N_SLICE2;
-      const newParity = parity ^ (m % 3 === 1 ? 0 : 1);
       if (
         phase2(
           depth + 1,
           togo - 1,
-          T.URtoDF[urtodf * 18 + m],
-          T.URFtoDLF[urftodlf * 18 + m],
-          newPerm,
-          newParity,
+          urtodfTab[urtodf * 18 + m],
+          urftodlfTab[urftodlf * 18 + m],
+          frTab[slicePerm * 18 + m] % N_SLICE2,
+          parity ^ (m % 3 === 1 ? 0 : 1),
           (m / 3) | 0,
         )
       ) {
@@ -504,11 +631,16 @@ function solveCube(cube, nodeBudget, first, maxLen) {
       stop = true;
       return;
     }
+    let d = sliceFlipTab[N_SLICE * flip + slice];
+    const dTwist = sliceTwistTab[N_SLICE * twist + slice];
+    if (dTwist > d) d = dTwist;
+    const dTf = tfTab[twist * N_FLIP + flip];
+    if (dTf > d) d = dTf;
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (d > togo) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -516,9 +648,9 @@ function solveCube(cube, nodeBudget, first, maxLen) {
       phase1(
         depth + 1,
         togo - 1,
-        T.flip[flip * 18 + m],
-        T.twist[twist * 18 + m],
-        (T.FRtoBR[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
+        flipTab[flip * 18 + m],
+        twistTab[twist * 18 + m],
+        (frTab[slice * N_SLICE2 * 18 + m] / N_SLICE2) | 0,
         (m / 3) | 0,
       );
       if (stop) return;
@@ -533,24 +665,51 @@ function solveCube(cube, nodeBudget, first, maxLen) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+/**
+ * The shortest solution found for one cube: every frame (the three axes,
+ * each forward and inverted) is searched in a fixed order with a fixed node
+ * budget, and the shortest answer wins; ties keep the earlier frame. The
+ * first frame also runs stage 1, so a solution always exists.
+ */
+export function solveBest(cube, budget) {
+  let best = null;
+  for (const sigma of AXES) {
+    const framed = sigma ? rotateState(cube, sigma) : cube;
+    const unframe = sigma ? invSigmaOf(sigma) : null;
+    for (const inverted of [false, true]) {
+      const target = inverted ? inverseCube(framed) : framed;
+      let found = null;
+      if (best === null) {
+        const firstRes = solveCube(target, Number.MAX_SAFE_INTEGER, true, MAX_LENGTH);
+        if (firstRes.moves === null) throw new Error(`no solution within ${MAX_LENGTH} moves`);
+        found = firstRes.moves;
+        const better = solveCube(target, budget, false, found.length - 1);
+        if (better.moves !== null) found = better.moves;
+      } else {
+        const better = solveCube(target, budget, false, best.length - 1);
+        if (better.moves !== null) found = better.moves;
+      }
+      if (found === null) continue;
+      let moves = inverted ? invertMoves(found) : found;
+      if (unframe) moves = renameMoves(moves, unframe);
+      if (best === null || moves.length < best.length) best = moves;
+    }
+  }
+  return best;
+}
+
 export function runMain() {
   initTables();
   for (const id of readdirSync(I).sort()) {
     const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
     if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    // Stage 1: a first solution, so the instance is always answered.
-    const firstRes = solveCube(cube, Number.MAX_SAFE_INTEGER, true, MAX_LENGTH);
-    let moves = firstRes.moves;
-    if (moves === null) throw new Error(`${id}: no solution within ${MAX_LENGTH} moves`);
-    // Stage 2: shorter ones, within a fixed node budget.
-    const better = solveCube(cube, IMPROVE_NODES, false, moves.length - 1);
-    if (better.moves !== null) moves = better.moves;
+    const best = solveBest(cube, IMPROVE_NODES);
     mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+    writeFileSync(join(O, id, 'solution.txt'), best.map(moveName).join(' ') + '\n');
   }
 }
 
-export { Cube, fromFacelets, twistGet, twistSet, flipGet, flipSet, COORDS, cornerParity, initTables, solveCube, moveName, T };
+export { Cube, fromFacelets, twistGet, twistSet, flipGet, flipSet, COORDS, cornerParity, initTables, solveCube, moveName, T, rotateState, inverseCube, invertMoves, renameMoves, invSigmaOf, SIGMA_RL, SIGMA_FB, AXES };
 
 import { pathToFileURL } from 'node:url';
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runMain();
