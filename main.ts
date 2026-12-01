@@ -659,10 +659,14 @@ function solveCube(cube, nodeBudget, first, maxLen) {
         if (dTwist > d) d = dTwist;
       }
     }
-    if (togo === 0) {
-      if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+    if (d === 0) {
+      // Round 10 (G1-stop): a phase-1 path that reaches G1 early is tried
+      // at this depth and not expanded further — its continuations only
+      // re-enter states whose totals phase 2 already prices from here.
+      if (depth === 0 || !IN_MOVES2[path[depth - 1]]) startPhase2(depth);
       return;
     }
+    if (togo === 0) return;
     if (d > togo) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
@@ -768,7 +772,7 @@ class CandHeap {
  * spending at most `budget` nodes in total. Returns the winning moves in
  * the original frame, or null when nothing shorter turned up.
  */
-function improveAll(cube, bestLen0, budget) {
+function improveAll(cube, bestLen0, budget, opts = {}) {
   initTables();
   const flipTab = T.flip;
   const twistTab = T.twist;
@@ -806,7 +810,42 @@ function improveAll(cube, bestLen0, budget) {
     allMin: new Array(6).fill(Infinity), // best estimate each frame has emitted
     cntMin: new Array(6).fill(0), // how many candidates at that estimate
     cntMin1: new Array(6).fill(0), // how many at that estimate plus one
+    genCap: budget - 1575758, // dynamic generation ceiling (staging)
+    totCap: budget, // dynamic attempt ceiling (staging)
   };
+
+  // Staged budgets (round 10): a cube that has reached stopLen is done —
+  // generation and attempts halt so its unspent nodes can be rolled over
+  // to worse cubes; a cube sitting at 18 is capped at cap18 total nodes.
+  // Pass 1's shallow sweep defaults to 26M (the split grid's 50% point):
+  // with rollover active it was the only split to clear both the practice
+  // and random-set gates; continuation searches pass a smaller cap.
+  const shallowCap = opts.shallow ?? 26000000;
+  const stopLen = opts.stopLen ?? -1;
+  const cap18 = opts.cap18 ?? null;
+  function refreshCaps() {
+    if (stopLen >= 0 && S.bestLen <= stopLen) {
+      S.genCap = 0;
+      S.totCap = 0;
+      S.stop = true;
+    } else if (cap18 !== null && S.bestLen <= 18) {
+      S.genCap = Math.min(S.genBudget, cap18 - 1575758);
+      S.totCap = Math.min(S.budget, cap18);
+    } else {
+      S.genCap = S.genBudget;
+      S.totCap = S.budget;
+    }
+  }
+  refreshCaps();
+
+  // Round 12 plumbing: a continuation search may inherit the frame
+  // evidence an earlier search on the same cube gathered, so its phase B
+  // ranks frames by that evidence instead of starting blind.
+  if (opts.frameStats) {
+    S.allMin = opts.frameStats.allMin.slice();
+    S.cntMin = opts.frameStats.cntMin.slice();
+    S.cntMin1 = opts.frameStats.cntMin1.slice();
+  }
 
   const frames = [];
   for (const sigma of AXES) {
@@ -867,7 +906,7 @@ function improveAll(cube, bestLen0, budget) {
   /** The phase-1 DFS: explores the subtree under the path already in
    * S.path, queueing each completed path via emit. */
   function dfs(fr, depth, togo, flip, twist, slice, last) {
-    if (++S.spent > S.genBudget) {
+    if (++S.spent > S.genCap) {
       S.genStop = true;
       return;
     }
@@ -880,10 +919,12 @@ function improveAll(cube, bestLen0, budget) {
         if (dTwist > d) d = dTwist;
       }
     }
-    if (togo === 0) {
-      if (d === 0 && (depth === 0 || !IN_MOVES2[S.path[depth - 1]])) emit(fr, depth);
+    if (d === 0) {
+      // G1-stop, as in solveCube's phase 1: emit here, do not expand.
+      if (depth === 0 || !IN_MOVES2[S.path[depth - 1]]) emit(fr, depth);
       return;
     }
+    if (togo === 0) return;
     if (d > togo) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
@@ -936,7 +977,7 @@ function improveAll(cube, bestLen0, budget) {
     const path = S.path;
     path.set(c.path);
     function phase2(depth, togo, urtodf, urftodlf, slicePerm, parity, last) {
-      if (++S.spent > (S.genDone ? S.budget : S.genBudget)) {
+      if (++S.spent > (S.genDone ? S.totCap : S.genCap)) {
         if (S.genDone) S.stop = true;
         else S.attStop = true;
         return false;
@@ -969,6 +1010,7 @@ function improveAll(cube, bestLen0, budget) {
       if (phase2(c.d1, d2, c.urtodf, c.urftodlf, c.slicePerm, c.parity, c.last)) {
         S.bestLen = c.d1 + d2;
         S.best = { fr: c.fr, moves: Array.from(path.subarray(0, c.d1 + d2)) };
+        refreshCaps();
         return;
       }
       if (S.stop || S.attStop) return;
@@ -1001,8 +1043,8 @@ function improveAll(cube, bestLen0, budget) {
   // shallow depths hold — in every frame, not just a favoured one — and
   // gathers the evidence phase B ranks by: the best estimate each frame
   // produced, and how many candidates it produced at that estimate.
-  const SHALLOW_NODES = 20484848;
-  while (S.spent < SHALLOW_NODES && !S.genStop) {
+  const SHALLOW_NODES = shallowCap;
+  while (S.spent < SHALLOW_NODES && !S.genStop && !S.stop) {
     let progressed = false;
     for (const fr of frames) {
       if (fr.level > S.bestLen - 1) {
@@ -1035,12 +1077,12 @@ function improveAll(cube, bestLen0, budget) {
         a.idx - b.idx,
     );
   let improved = true;
-  while (improved && !S.genStop && S.spent < S.genBudget) {
+  while (improved && !S.genStop && !S.stop && S.spent < S.genCap) {
     improved = false;
     for (const fr of ranked) {
-      if (S.genStop || S.spent >= S.genBudget) break;
+      if (S.genStop || S.spent >= S.genCap) break;
       if (fr.level > S.bestLen - 1) continue;
-      const sliceEnd = Math.min(S.genBudget, S.spent + 28363636);
+      const sliceEnd = Math.min(S.genCap, S.spent + 28363636);
       const beforeLen = S.bestLen;
       while (!S.genStop && S.spent < sliceEnd && fr.level <= S.bestLen - 1) {
         genChunk(fr);
@@ -1056,10 +1098,11 @@ function improveAll(cube, bestLen0, budget) {
   S.genDone = true;
   drain();
 
-  if (S.best === null) return null;
+  const stats = { allMin: S.allMin.slice(), cntMin: S.cntMin.slice(), cntMin1: S.cntMin1.slice() };
+  if (S.best === null) return { moves: null, spent: S.spent, stats };
   let moves = S.best.fr.inverted ? invertMoves(S.best.moves) : S.best.moves;
   if (S.best.fr.sigma) moves = renameMoves(moves, invSigmaOf(S.best.fr.sigma));
-  return moves;
+  return { moves, spent: S.spent, stats };
 }
 
 // ---------------------------------------------------------------- the driver
@@ -1076,18 +1119,106 @@ export function solveBest(cube, budget) {
   if (firstRes.moves === null) throw new Error(`no solution within ${MAX_LENGTH} moves`);
   let best = firstRes.moves;
   const better = improveAll(cube, best.length, budget);
-  if (better !== null && better.length < best.length) best = better;
+  if (better.moves !== null && better.moves.length < best.length) best = better.moves;
   return best;
 }
 
 export function runMain() {
   initTables();
+  // Round 10: cross-cube budget rollover. The set's improving budget is
+  // still capped at 52M nodes per cube on average, but it is spent in two
+  // passes. Pass 1 runs the staged search (see improveAll's opts): a cube
+  // that reaches 17 moves stops at once, a cube at 18 is capped at 39M,
+  // only a cube still at 19+ may burn its whole 52M. Whatever a cube did
+  // not spend falls into a pool.
+  //
+  // Round 13: pass 2 is two-stage (round 12's variant C, selected over
+  // the round-10 pass 2 and two sibling schedules on 60 fresh random
+  // instances: mean 751.9 vs 747.3 and 744.9 points per instance, a 5-0
+  // win/loss record against the old schedule, and the >=20-move tail cut
+  // from 10 cubes to 5). Stage 2a gives every 19-move cube a guaranteed
+  // top-up of pure phase-B deepening — no shallow sweep; the frames are
+  // ranked by the evidence pass 1 gathered (opts.frameStats) — stopping
+  // the moment it reaches 18, with unspent nodes falling back into the
+  // pool. Stage 2b then pours the rest of the pool into the cubes still
+  // at 20+, worst first, in even-split rounds of the same zero-shallow
+  // deepening; any pool left after that goes to the 18-move cubes the
+  // same way. Every rule is a function of node counts and move counts
+  // only, so runs stay byte-identical.
+  const ENT = IMPROVE_NODES;
+  const recs = [];
   for (const id of readdirSync(I).sort()) {
     const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
     if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    const best = solveBest(cube, IMPROVE_NODES);
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), best.map(moveName).join(' ') + '\n');
+    const firstRes = solveCube(cube, Number.MAX_SAFE_INTEGER, true, MAX_LENGTH);
+    if (firstRes.moves === null) throw new Error(`no solution within ${MAX_LENGTH} moves`);
+    let moves = firstRes.moves;
+    const res = improveAll(cube, moves.length, ENT, { stopLen: 17, cap18: 39000000 });
+    const spent = Math.min(res.spent, ENT);
+    if (res.moves !== null && res.moves.length < moves.length) moves = res.moves;
+    recs.push({ id, cube, moves, len: moves.length, spent, stats: res.stats });
+  }
+  let pool = recs.reduce((a, r) => a + (ENT - r.spent), 0);
+  const byWorst = (a, b) => b.len - a.len || (a.id < b.id ? -1 : 1);
+  const byId = (a, b) => (a.id < b.id ? -1 : 1);
+
+  /** Books one improveAll call against cube record r; returns nodes used. */
+  function account(r, res, grant) {
+    const s = Math.min(res.spent, grant);
+    r.spent += s;
+    if (res.stats) r.stats = res.stats;
+    if (res.moves !== null && res.moves.length < r.len) {
+      r.moves = res.moves;
+      r.len = res.moves.length;
+    }
+    return s;
+  }
+
+  // Stage 2a: every 19-move cube first gets a guaranteed top-up of pure
+  // phase-B deepening (no shallow sweep; pass-1 evidence ranks the
+  // frames), stopping the moment it reaches 18; unspent nodes fall back
+  // into the pool.
+  const n19 = recs.filter((r) => r.len === 19).sort(byId);
+  if (pool > 0 && n19.length > 0) {
+    const g = Math.min(13000000, Math.floor(pool / n19.length));
+    if (g >= 2000000) {
+      for (const r of n19) {
+        pool -= account(r, improveAll(r.cube, r.len, g, { stopLen: 18, shallow: 0, frameStats: r.stats }), g);
+      }
+    }
+  }
+  // Stage 2b: the rest of the pool, 2a savings included, goes to the
+  // cubes still at 20+, worst first, in even-split rounds.
+  let elig = recs.filter((r) => r.len >= 20).sort(byWorst);
+  for (let round = 0; round < 4 && pool >= 2000000 && elig.length > 0; round++) {
+    const g = Math.floor(pool / elig.length);
+    if (g < 2000000) break;
+    let used = 0;
+    const next = [];
+    for (const r of elig) {
+      const s = account(r, improveAll(r.cube, r.len, g, { stopLen: 17, shallow: 0, frameStats: r.stats }), g);
+      used += s;
+      if (r.len >= 20 && s >= g - 1000) next.push(r);
+    }
+    pool -= used;
+    elig = next.sort(byWorst);
+  }
+  // Leftover: whatever pool remains goes to the 18-move cubes, again as
+  // zero-shallow deepening on inherited evidence.
+  if (pool >= 2000000) {
+    const e18 = recs.filter((r) => r.len === 18).sort(byId);
+    if (e18.length > 0) {
+      const g = Math.floor(pool / e18.length);
+      if (g >= 2000000) {
+        for (const r of e18) {
+          pool -= account(r, improveAll(r.cube, r.len, g, { stopLen: 17, shallow: 0, frameStats: r.stats }), g);
+        }
+      }
+    }
+  }
+  for (const r of recs) {
+    mkdirSync(join(O, r.id), { recursive: true });
+    writeFileSync(join(O, r.id, 'solution.txt'), r.moves.map(moveName).join(' ') + '\n');
   }
 }
 
